@@ -2,8 +2,11 @@ import re
 import os
 import uuid
 import time
+import json
+import random
+import socket
 import binascii
-from datetime import datetime
+from datetime import datetime, timezone
 
 import gevent.monkey
 gevent.monkey.patch_all()
@@ -16,6 +19,11 @@ import urllib3
 from google.protobuf.internal.decoder import _DecodeVarint, _DecodeVarint32
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+try:
+    import urllib3.util.connection as _u3_conn
+    _u3_conn.allowed_gai_family = lambda: socket.AF_INET
+except Exception:
+    pass
 
 try:
     import jwt as pyjwt
@@ -33,7 +41,6 @@ try:
             {'Content-Type': 'application/json'}
         )
 except ImportError:
-    import json
     def _jsonify(data, status=200):
         return make_response(
             json.dumps(data, indent=2, ensure_ascii=False),
@@ -51,13 +58,42 @@ adapter = requests.adapters.HTTPAdapter(
 session.mount('https://', adapter)
 session.mount('http://', adapter)
 
-# ====== AES KEYS ======
+# ====== AES KEYS (BIO & OB56 LOGIN) ======
 AES_KEY = b'Yg&tc%DEuh6%Zc^8'
 AES_IV  = b'6oyZDr22E3ychjM%'
 
+OB56_AES_KEY = b"4>!?DMF*4U+:T$.4"
+OB56_AES_IV = b"tru1*eN!tIC.b}j~"
+OB56_CLIENT_SECRET = os.environ.get(
+    "FF_CLIENT_SECRET",
+    "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3"
+)
+OB56_GAME_VERSION = os.environ.get("CLIENT_VERSION", "1.135.3")
+OB56_GAME_VERSION_CODE = os.environ.get("CLIENT_VERSION_CODE", "2019121489")
+OB56_VERCFG_SIGN = os.environ.get("FF_VERCFG_SIGN", "1.d730388340c30660")
+
+OB56_FIELD_22 = bytes.fromhex(
+    "474752450101010074020000a1c032da9739fca9d42675b36ae2d8bb1eb62363db9e9aacf5e31b69bba429f196af2a8d"
+    "07fc613241718f7b614109fa3ad737f74ed07d8102719606abe4a08b9535b4edebc820f32a71b5ec6c13691b95ff26dc"
+    "3fc04c7b56961743ba398580cc82fe653005f417a05814f4d9a724a4b0c88954c141c765de7ee4833cf72db56cb65b04"
+    "1440fbc85cb901eb6a8c391989645e18233d40eb488411d71cda9af027b9746d05a8d4eafa737db9dd4a876eee8ccb5a"
+    "7d76ae9ac3c786a2e601bc0ebd50696a34b3b0e0e6ba74b4608cd73b3a513acda9eddc05d23dad74b4840d99e1c7abb7"
+    "d880c1519806124ba63aeda42a5658e45b7311d5a7d0e1d1e17c95bb83c9f23c6d5ffa32ef2aa1314084727fff95704f"
+    "5194e2f79cd02c5dd5407a31fade65f53246d7f1f2672ebad8ecbd5cef2f55358f20307b80642f2b694bb34bb51a3eeb"
+    "f615f9e0dc8157f15adea4fb1187daeaf11141c5f4299bdfebf5da802ffcaa2d2c1dcda0ecba2af2fb95a03a93a60189"
+    "508f1d55a3e8759fc12f1589a40be776f941250127a3a4c50cfb3c5272201181c615a479ff73b269f4d0ad427ec9579fe"
+    "c714ce46821db1285f3aa6c4ac08c18d209dd1db665c497f24926fb63ffc299236bc12b8b0a8eec7b02fa1bd2a0d163b"
+    "52520706a96aeda5b715144ad6f43760ac1b8e64d5513c4eb0a7beb8f1fc45acc92a8f7cee77fee3e3411a94fb81921a"
+    "b347a61284d2031899677a0efe11a4fa40a46e53ff3d9e1e333de215eeaab16d8f16885c45f1a11cf28d4fe3d08f58d3"
+    "4a0a326bb9bc4374fc5ebf3f8df781630b04d106791397c26a37f891aeb1722b72c3c21789f0753d63d508b2705d62a4b"
+    "5671aefae8e902c041dea04bdbf71523a85bbbb3798e162133017d4751665cd1f6f3959dd5d48d7873541b8c0ade5731"
+    "e94b8177f6b089"
+)
+OB56_FIELD_102 = bytes.fromhex("4a521717585a5f0848530e170e58110d173a5d0508545c730914076a1507525b436b5a0162")
+
 # ====== VERSION & URLs (OB56) ======
 OB_VERSION = os.environ.get("OB_VERSION", "OB56")
-CLIENT_VERSION = os.environ.get("CLIENT_VERSION", "1.134.1")
+CLIENT_VERSION = OB56_GAME_VERSION
 FREEFIRE_VERSION = OB_VERSION
 
 LOGIN_URL = os.environ.get("FF_LOGIN_URL", "https://loginbp.ppmainecoonghj.com")
@@ -84,8 +120,10 @@ def encode_varint(value):
 
 def build_payload_from_dict(fields_dict):
     payload = b''
-    for key, value in sorted(fields_dict.items()):
+    for key, value in sorted(fields_dict.items(), key=lambda kv: int(kv[0])):
         field_num = int(key)
+        if value is None:
+            continue
         if isinstance(value, bool):
             payload += encode_varint((field_num << 3) | 0) + encode_varint(1 if value else 0)
         elif isinstance(value, int):
@@ -114,6 +152,8 @@ def decode_protobuf(data):
             value, pos = _DecodeVarint(data, pos)
         elif wire_type == 2:
             size, pos = _DecodeVarint32(data, pos)
+            if size is None or pos + size > length:
+                break
             raw = data[pos:pos + size]
             pos += size
             try:
@@ -121,13 +161,17 @@ def decode_protobuf(data):
             except Exception:
                 value = raw
         elif wire_type == 5:
+            if pos + 4 > length:
+                break
             value = int.from_bytes(data[pos:pos + 4], 'little')
             pos += 4
         elif wire_type == 1:
+            if pos + 8 > length:
+                break
             value = int.from_bytes(data[pos:pos + 8], 'little')
             pos += 8
         else:
-            raise ValueError(f"Unsupported wire type {wire_type}")
+            break
         if field_number in fields:
             if not isinstance(fields[field_number], list):
                 fields[field_number] = [fields[field_number]]
@@ -136,65 +180,80 @@ def decode_protobuf(data):
             fields[field_number] = value
     return fields
 
-def build_major_login_payload(open_id, access_token):
+def _extract_str_field(decoded, field_num):
+    if not isinstance(decoded, dict):
+        return None
+    val = decoded.get(field_num)
+    if isinstance(val, list) and val:
+        val = val[0]
+    if isinstance(val, bytes):
+        try:
+            val = val.decode('utf-8', errors='replace')
+        except Exception:
+            return None
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    return None
+
+def build_major_login_payload(open_id, access_token, platform="4", region="ME"):
+    plat_str = str(platform or "4")
+    plat_int = int(plat_str) if plat_str.isdigit() else 4
+    reg_upper = (region or "ME").upper()
+    device_id = f"Google|{uuid.uuid4()}"
+    client_ip = random.choice(["178.130.120.15", "82.167.12.33", "103.145.210.140"])
     fields = {
-        3: str(datetime.now())[:-7],
+        3: datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
         4: "free fire",
-        5: 1,
-        7: f"{CLIENT_VERSION}",
-        8: "Android OS 11 / API-30 (RQ3A.210805.001)",
+        5: 1 if plat_str in ("1", "4") else plat_int,
+        7: OB56_GAME_VERSION,
+        8: "Android OS 14 / API-34 (UP1A.231005.007/E135FXXSEEZE2)",
         9: "Handheld",
-        10: "Verizon",
-        11: "WIFI",
-        12: 1080,
-        13: 2400,
-        14: "440",
-        15: "ARMv8",
-        16: 6144,
-        17: "Adreno (TM) 650",
-        18: "OpenGL ES 3.2 V@1.50",
-        19: f"Google|{uuid.uuid4()}",
-        20: "",
-        21: "en",
-        22: open_id,
-        23: "4",
+        10: "airtel",
+        11: "CarrierDataNetwork",
+        12: 1672,
+        13: 750,
+        14: "338",
+        15: "ARMv7 VFPv3 NEON | 2002 | 8",
+        16: 3702,
+        17: "Mali-G52",
+        18: "OpenGL ES 3.2 v1.r38p1-01bet0-mbs2v41_0.6d20ec041e51b2f2d25dfc265586ebe8",
+        19: device_id,
+        20: client_ip,
+        21: "ar" if reg_upper == "ME" else "en",
+        22: str(open_id),
+        23: plat_str,
         24: "Handheld",
-        25: {6: 55, 8: 81},
-        29: access_token,
+        25: "samsung SM-E135F",
+        26: reg_upper,
+        29: str(access_token),
         30: 1,
-        41: "Verizon",
-        42: "WIFI",
+        41: "airtel",
+        42: "Cellular",
         57: "7428b253defc164018c604a1ebbfebdf",
-        60: 128512, 61: 38000, 62: 110731, 63: 18000, 64: 18000, 65: 26628,
-        66: 25000, 67: 119234, 73: 3,
-        74: "/data/app/~~random/base.apk",
-        76: 1, 77: "hash|base.apk", 78: 3, 79: 2, 81: "64", 83: "2024010012",
-        86: "OpenGLES3", 87: 16383, 88: 4,
-        89: b"FwQVTgUPX1UaUllDDwcWCRBpWAUOUgsvA1snWlBaO1kFYg==",
-        92: 9000, 93: "android", 94: "", 95: 110009, 97: 1, 98: 0, 99: "4", 100: "4",
+        60: 52037, 61: 5355, 62: 3723, 63: 3, 64: 5483, 65: 52037, 66: 5483, 67: 52037,
+        73: 1,
+        74: "/data/app/com.dts.freefireth-luEmAzOfnaLrcevaINXDzw==/lib/arm64",
+        76: 1,
+        77: "2005116b63d621a3d42d55a46afff998|/data/app/com.dts.freefireth-luEmAzOfnaLrcevaINXDzw==/base.apk",
+        78: 3, 79: 2, 81: "64",
+        83: OB56_GAME_VERSION_CODE,
+        85: 3, 86: "OpenGLES2", 87: 8191, 88: plat_int,
+        90: "Riyadh", 91: "A", 92: random.randint(8000, 18000), 93: "android",
+        94: "KqsHT3Yeqo3RLRl8efNiL3aL/1SHwlSrtK0DwNAqdkNBQz70TeVy+icaIwuR3UK4b65Uf3IG5xBFEv0uu+jQZI+rOYCmNCsXjJT4QcZaYgoaaUGG",
+        95: 111107,
+        96: '{"cur_rate":null,"support_etc2":false}',
+        97: 1, 98: 1, 99: plat_str, 100: plat_str,
+        102: OB56_FIELD_102,
+        104: 53792, 105: 1,
+        106: "https://dl-bs.ggpolarbear.com/live/ABHotUpdates/|https://core-bs.ggpolarbear.com/live/ABHotUpdates/|6a424c8e961f5b2ca2bb70259b5a2685",
+        107: OB56_VERCFG_SIGN,
+        108: OB56_FIELD_22,
     }
     return build_payload_from_dict(fields)
 
 def encrypt_message(plaintext: bytes) -> bytes:
-    cipher = AES.new(AES_KEY, AES.MODE_CBC, AES_IV)
+    cipher = AES.new(OB56_AES_KEY, AES.MODE_CBC, OB56_AES_IV)
     return cipher.encrypt(pad(plaintext, AES.block_size))
-
-def strip_major_login_prefix(body: bytes) -> bytes:
-    if len(body) <= 64:
-        return body
-    try:
-        d0 = decode_protobuf(body)
-        if 8 in d0:
-            return body
-    except Exception:
-        pass
-    try:
-        d64 = decode_protobuf(body[64:])
-        if 8 in d64:
-            return body[64:]
-    except Exception:
-        pass
-    return body[64:]
 
 # ====== OAUTH GUEST LOGIN ======
 OAUTH_HEADERS = {
@@ -206,7 +265,7 @@ OAUTH_HEADERS = {
 OAUTH_PAYLOAD_TEMPLATE = {
     "response_type": "token",
     "client_type": "2",
-    "client_secret": "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3",
+    "client_secret": OB56_CLIENT_SECRET,
     "client_id": "100067",
     "grant_type": "guest"
 }
@@ -220,7 +279,8 @@ def perform_guest_login(uid, password):
         if r.status_code != 200:
             return None, None
         j = r.json()
-        return j.get("access_token"), j.get("open_id")
+        data = j.get("data") if isinstance(j.get("data"), dict) else j
+        return data.get("access_token"), data.get("open_id")
     except Exception:
         return None, None
 
@@ -241,43 +301,66 @@ def inspect_access_token(access_token):
     except ValueError:
         return None, "Inspect invalid JSON"
 
-# ====== MAJOR LOGIN ======
+# ====== MAJOR LOGIN (OB56) ======
 MAJORLOGIN_HEADERS = {
-    "User-Agent": "UnityPlayer/2021.3.14f1 (UnityWebRequest/1.0, libcurl/7.84.0-DEV)",
+    "Host": "loginbp.ppmainecoonghj.com",
+    "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
     "Accept": "*/*",
     "Accept-Encoding": "deflate, gzip",
     "X-Ga-Sv": str(int(time.time())),
     "Authorization": "Bearer ",
     "X-Ga": "v1 1",
-    "ReleaseVersion": f"{OB_VERSION}",
+    "ReleaseVersion": OB_VERSION,
     "Content-Type": "application/x-www-form-urlencoded",
-    "X-Unity-Version": "2021.3.14f1"
+    "X-Unity-Version": "2018.4.12f1"
 }
 
-def perform_major_login(access_token, open_id):
-    if not access_token or not access_token.strip():
-        return None
-    plain = build_major_login_payload(open_id, access_token)
+def perform_major_login_with_server(access_token, open_id, platform="4", region="ME"):
+    if not access_token or not str(access_token).strip():
+        return None, None
+    plain = build_major_login_payload(open_id, access_token, platform=platform, region=region)
     encrypted = encrypt_message(plain)
     headers = MAJORLOGIN_HEADERS.copy()
-    headers["Authorization"] = f"Bearer {access_token.strip()}"
-    headers["X-Ga-Sv"] = str(int(time.time()))
+    headers["Authorization"] = f"Bearer {str(access_token).strip()}"
+    headers["ReleaseVersion"] = OB_VERSION
     url = MAJOR_LOGIN_URL
+
     for attempt in range(3):
         try:
+            headers["X-Ga-Sv"] = str(int(time.time()))
             r = session.post(url, data=encrypted, headers=headers, verify=False, timeout=15)
-            if r.status_code == 200:
-                body = strip_major_login_prefix(r.content)
-                decoded = decode_protobuf(body)
-                token = decoded.get(8)
-                if isinstance(token, bytes):
-                    token = token.decode('utf-8', errors='replace')
-                if token:
-                    return token
+            if r.status_code == 200 and len(r.content) >= 20:
+                best, best_score = None, -1
+                for off in (0, 64, 48, 32, 80, 16, 128, 8, 96, 60, 56, 40, 24, 20, 12, 4):
+                    if off >= len(r.content):
+                        continue
+                    try:
+                        cand = decode_protobuf(r.content[off:])
+                    except Exception:
+                        continue
+                    if not isinstance(cand, dict) or not cand:
+                        continue
+                    has_jwt = _extract_str_field(cand, 8) is not None
+                    has_url = _extract_str_field(cand, 10) is not None
+                    score = len(cand) + (100 if has_jwt else 0) + (50 if has_url else 0)
+                    if score > best_score:
+                        best, best_score = cand, score
+                    if has_jwt and has_url:
+                        break
+                jwt_token = _extract_str_field(best, 8)
+                if jwt_token and jwt_token.startswith("eyJ"):
+                    server_url = _extract_str_field(best, 10)
+                    if server_url:
+                        server_url = server_url.rstrip("/")
+                    return jwt_token, server_url
             time.sleep(1)
         except Exception:
             time.sleep(1)
-    return None
+    return None, None
+
+def perform_major_login(access_token, open_id, platform="4", region="ME"):
+    jwt_token, _ = perform_major_login_with_server(access_token, open_id, platform=platform, region=region)
+    return jwt_token
 
 # ====== BIO UPLOAD ======
 BIO_HEADERS = {
@@ -296,7 +379,7 @@ def encrypt_bio_data(data_bytes):
     padded = pad(data_bytes, AES.block_size)
     return cipher.encrypt(padded)
 
-def upload_bio_request(jwt_token, bio_text):
+def upload_bio_request(jwt_token, bio_text, server_base_url=None):
     try:
         fields = {
             2: 17,
@@ -311,7 +394,11 @@ def upload_bio_request(jwt_token, bio_text):
         encrypted = encrypt_bio_data(data_bytes)
         headers = BIO_HEADERS.copy()
         headers["Authorization"] = f"Bearer {jwt_token}"
-        resp = session.post(FREEFIRE_UPDATE_URL, headers=headers, data=encrypted, timeout=20, verify=False)
+        target_url = (
+            f"{server_base_url.rstrip('/')}/UpdateSocialBasicInfo"
+            if server_base_url else FREEFIRE_UPDATE_URL
+        )
+        resp = session.post(target_url, headers=headers, data=encrypted, timeout=20, verify=False)
         status_text = "success" if resp.status_code == 200 else "failed"
         raw_hex = binascii.hexlify(resp.content).decode('utf-8')
         return {
@@ -506,6 +593,7 @@ def combined_bio_upload():
     final_uid = None
     final_name = None
     final_region = None
+    final_server_url = None
 
     if jwt_token:
         final_jwt = jwt_token
@@ -518,7 +606,7 @@ def combined_bio_upload():
         if acc_token and login_openid:
             final_access_token = acc_token
             final_open_id = login_openid
-            final_jwt = perform_major_login(final_access_token, final_open_id)
+            final_jwt, final_server_url = perform_major_login_with_server(final_access_token, final_open_id)
             if final_jwt:
                 j_uid, j_name, j_region, _ = decode_jwt_info(final_jwt)
                 final_uid, final_name, final_region = j_uid, j_name, j_region
@@ -538,7 +626,7 @@ def combined_bio_upload():
                 "message": f"Invalid Access Token - {err or 'open_id not found'}"
             }, 400)
 
-        final_jwt = perform_major_login(final_access_token, final_open_id)
+        final_jwt, final_server_url = perform_major_login_with_server(final_access_token, final_open_id)
         if final_jwt:
             j_uid, j_name, j_region, _ = decode_jwt_info(final_jwt)
             final_uid, final_name, final_region = j_uid, j_name, j_region
@@ -551,7 +639,7 @@ def combined_bio_upload():
     if not final_jwt:
         return _jsonify({"status": "failed", "message": "JWT Generation Failed"}, 500)
 
-    result = upload_bio_request(final_jwt, bio)
+    result = upload_bio_request(final_jwt, bio, server_base_url=final_server_url)
 
     response_data = {
         "status": result["status"],
